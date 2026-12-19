@@ -1280,6 +1280,8 @@
     "vaapi_strict_rc_buffer_desc": "VAAPI 編碼器的嚴格碼控緩衝處理，僅在驅動異常時開啟。",
     "variable_refresh_rate": "可變刷新率 (VRR)",
     "variable_refresh_rate_desc": "允許視訊流幀率與渲染幀率匹配以支援 VRR。啟用後，僅在有新幀可用時進行編碼，允許流跟隨實際渲染幀率。",
+    "vrr_dynamic_bitrate": "VRR 動態碼率補償（實驗，僅 NVENC）",
+    "vrr_dynamic_bitrate_desc": "幀率下降時自動放大編碼器碼率與 VBV，使總碼率維持在上限附近；僅在 NVENC 編碼器上生效。",
     "vdd_driver_browser_hint": "請在主機上開啟 Sunshine 桌面端，進入 VDD 設定安裝或修復驅動程式。",
     "vdd_driver_desktop_hint": "可在這裡安裝或修復隨附驅動；Sunshine 會在繼續前完成驗證。",
     "vdd_driver_install_repair": "安裝 / 修復",

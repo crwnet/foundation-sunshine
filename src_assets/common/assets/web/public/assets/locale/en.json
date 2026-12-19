@@ -1157,6 +1157,8 @@
     "vaapi_strict_rc_buffer_desc": "Strict rate-control buffer handling for the VAAPI encoder; enable only when the driver misbehaves.",
     "variable_refresh_rate": "Variable refresh rate (VRR)",
     "variable_refresh_rate_desc": "Allow video stream framerate to match render framerate for VRR support. When enabled, encoding only occurs when new frames are available, allowing the stream to follow the actual render framerate.",
+    "vrr_dynamic_bitrate": "VRR dynamic bitrate compensation (experimental, NVENC only)",
+    "vrr_dynamic_bitrate_desc": "When the encode framerate drops, the encoder bitrate and VBV are inflated automatically so the on-wire bitrate stays near the client-set ceiling; takes effect with the NVENC encoder only.",
     "vdd_driver_browser_hint": "Open the Sunshine desktop app on the host, go to VDD settings, and install or repair the driver.",
     "vdd_driver_desktop_hint": "Install or repair the bundled driver here. Sunshine will verify it before continuing.",
     "vdd_driver_install_repair": "Install / Repair",

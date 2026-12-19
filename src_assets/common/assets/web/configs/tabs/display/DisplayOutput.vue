@@ -167,6 +167,7 @@ const open = ref(['display_devices', 'capture_target', 'window_title'].includes(
     />
     <MGroup>
       <CfgSwitch :config="config" k="variable_refresh_rate" def="disabled" />
+      <CfgSwitch :config="config" k="vrr_dynamic_bitrate" def="disabled" :disabled="config.variable_refresh_rate !== 'enabled'" />
     </MGroup>
   </MSection>
 

@@ -218,6 +218,12 @@ target_link_libraries(video_pacing_unit_tests PRIVATE gtest_main sunshine_projec
 set_target_properties(video_pacing_unit_tests PROPERTIES CXX_STANDARD 23)
 add_test(NAME video_pacing_unit_tests COMMAND video_pacing_unit_tests)
 
+add_executable(video_vrr_budget_unit_tests ${CMAKE_SOURCE_DIR}/tests/unit/test_video_vrr_budget.cpp)
+target_include_directories(video_vrr_budget_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(video_vrr_budget_unit_tests PRIVATE gtest_main sunshine_project_options sunshine_coverage)
+set_target_properties(video_vrr_budget_unit_tests PROPERTIES CXX_STANDARD 23)
+add_test(NAME video_vrr_budget_unit_tests COMMAND video_vrr_budget_unit_tests)
+
 add_executable(expected_failures_unit_tests ${CMAKE_SOURCE_DIR}/tests/unit/test_expected_failures.cpp)
 target_include_directories(expected_failures_unit_tests PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(expected_failures_unit_tests PRIVATE gtest_main Boost::asio sunshine_project_options sunshine_coverage)

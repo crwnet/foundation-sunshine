@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #define NVENC_INT_VERSION (NVENCAPI_MAJOR_VERSION * 100 + NVENCAPI_MINOR_VERSION)
 
@@ -244,6 +245,12 @@ namespace nvenc {
     }
 
     encoder_params.rfi = get_encoder_cap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION);
+
+    // Compensation is opt-in even when the encoder accepts dynamic rate-control
+    // changes.  Capability is queried once with the session open, not assumed
+    // from the API version or codec.
+    dynamic_bitrate_change_supported =
+      NVENC_INT_VERSION >= 1100 && get_encoder_cap(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE) > 0;
 
     // Frame budget guard: presets trade per-frame encode time for compression
     // efficiency. When the configured preset cannot fit within a fixed fraction
@@ -762,6 +769,10 @@ namespace nvenc {
     saved_init_params = init_params;
     current_enc_config = enc_config;
     saved_init_params.encodeConfig = &current_enc_config;  // 确保指针指向我们的成员变量
+    compensation_base_config = current_enc_config;
+    compensation_base_valid = true;
+    compensation_active = false;
+    compensation_target_kbps = 0;
 
     encoder_state = {};
     fail_guard.disable();
@@ -810,6 +821,11 @@ namespace nvenc {
     luminance_stats = {};
     dynamic_metadata.configure({});
     dynamic_metadata.reset();
+    compensation_base_config = {};
+    compensation_base_valid = false;
+    dynamic_bitrate_change_supported = false;
+    compensation_active = false;
+    compensation_target_kbps = 0;
   }
 
   nvenc_encoded_frame
@@ -929,7 +945,7 @@ namespace nvenc {
       // This can happen with B-frame reordering or lookahead. Return empty frame to signal
       // the caller should continue without treating this as an error.
       BOOST_LOG(debug) << "NvEnc: frame " << frame_index << " buffered (need more input)";
-      return { {}, frame_index, false, false };
+      return { {}, frame_index, false, false, true };
     }
     if (nvenc_failed(encode_status)) {
       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
@@ -956,6 +972,7 @@ namespace nvenc {
       lock_bitstream.outputTimeStamp,
       lock_bitstream.pictureType == NV_ENC_PIC_TYPE_IDR,
       encoder_state.rfi_needs_confirmation,
+      true,
     };
 
     if (encoder_state.rfi_needs_confirmation) {
@@ -1017,6 +1034,11 @@ namespace nvenc {
   }
 
   bool
+  nvenc_base::supports_compensation_bitrate() const {
+    return dynamic_bitrate_change_supported;
+  }
+
+  bool
   nvenc_base::set_bitrate(int bitrate_kbps) {
     if (!encoder) {
       BOOST_LOG(warning) << "NvEnc: 编码器未初始化，无法设置码率";
@@ -1041,18 +1063,20 @@ namespace nvenc {
     is_av1 = (saved_init_params.encodeGUID == NV_ENC_CODEC_AV1_GUID);
 #endif
 
-    // 复制当前配置，准备修改
-    NV_ENC_CONFIG enc_config = current_enc_config;
+    // A global base change starts from the uncompensated snapshot, not from
+    // whichever temporary compensation target happens to be active.  Otherwise
+    // VBV would inherit the compensation multiplier as part of its new base.
+    NV_ENC_CONFIG enc_config = compensation_base_valid ? compensation_base_config : current_enc_config;
+    const uint32_t previous_base_bitrate = enc_config.rcParams.averageBitRate;
     enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
     enc_config.rcParams.maxBitRate = bitrate_kbps * 1000;
 
     // HEVC需调整VBV缓冲区应对更大码率
     if (is_hevc) {
-      uint32_t prev_bitrate = current_enc_config.rcParams.averageBitRate;
-      uint32_t old_vbv_size = current_enc_config.rcParams.vbvBufferSize;
+      uint32_t old_vbv_size = enc_config.rcParams.vbvBufferSize;
       uint32_t new_vbv_size = old_vbv_size;
 
-      new_vbv_size = static_cast<uint32_t>((static_cast<uint64_t>(bitrate_kbps) * 1000 * old_vbv_size) / prev_bitrate);
+      new_vbv_size = static_cast<uint32_t>((static_cast<uint64_t>(bitrate_kbps) * 1000 * old_vbv_size) / previous_base_bitrate);
 
       // 防止VBV缓冲区过小
       if (new_vbv_size < 1000 * 100) new_vbv_size = 1000 * 100;  // 至少100K
@@ -1066,7 +1090,10 @@ namespace nvenc {
     reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
 
     // HEVC码率提升时重置编码器状态
-    if (is_hevc && bitrate_kbps * 1000 > current_enc_config.rcParams.averageBitRate) {
+    // Compare with the previous uncompensated base: when a compensation target
+    // is active, current_enc_config carries that temporary target and must not
+    // change the global path's reset decision.
+    if (is_hevc && bitrate_kbps * 1000 > previous_base_bitrate) {
       BOOST_LOG(debug) << "NvEnc: HEVC码率提升，重置编码器状态";
       reconfigure_params.resetEncoder = 1;
       reconfigure_params.forceIDR = 1;
@@ -1078,14 +1105,102 @@ namespace nvenc {
     }
 
     // 更新当前配置
-    current_enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
-    current_enc_config.rcParams.maxBitRate = bitrate_kbps * 1000;
-    if (is_hevc) {
-      current_enc_config.rcParams.vbvBufferSize = enc_config.rcParams.vbvBufferSize;
-    }
+    current_enc_config = enc_config;
+    compensation_base_config = enc_config;
+    compensation_base_valid = true;
+    compensation_active = false;
+    compensation_target_kbps = 0;
 
     const char *codec_name = is_hevc ? "HEVC" : (is_av1 ? "AV1" : "AVC");
     BOOST_LOG(info) << "NvEnc: " << codec_name << " 码率已成功调整为 " << bitrate_kbps << " Kbps";
+    return true;
+  }
+
+  bool
+  nvenc_base::set_compensation_bitrate(int target_kbps, int base_kbps) {
+    if (!encoder || !nvenc) {
+      BOOST_LOG(warning) << "NvEnc: 编码器或接口未初始化，无法设置补偿目标";
+      return false;
+    }
+    if (!dynamic_bitrate_change_supported) {
+      BOOST_LOG(warning) << "NvEnc: 当前会话不支持动态码率修改，忽略补偿目标 " << target_kbps << " Kbps";
+      return false;
+    }
+    if (!compensation_base_valid) {
+      BOOST_LOG(warning) << "NvEnc: 缺少基础码率快照，忽略补偿目标 " << target_kbps << " Kbps";
+      return false;
+    }
+    if (base_kbps <= 0 || base_kbps > 800000 || target_kbps <= 0 || target_kbps > 800000) {
+      BOOST_LOG(error) << "NvEnc: 补偿码率无效: target=" << target_kbps
+                       << " base=" << base_kbps << " Kbps (有效范围: 1~800000)";
+      return false;
+    }
+    if (target_kbps < base_kbps) {
+      BOOST_LOG(error) << "NvEnc: 补偿目标低于基础码率: target=" << target_kbps
+                       << " base=" << base_kbps << " Kbps";
+      return false;
+    }
+
+    const uint64_t snapshot_average_kbps = compensation_base_config.rcParams.averageBitRate / 1000;
+    if (snapshot_average_kbps != static_cast<uint64_t>(base_kbps)) {
+      BOOST_LOG(warning) << "NvEnc: 补偿基础码率与快照不一致: passed=" << base_kbps
+                         << " snapshot=" << snapshot_average_kbps << " Kbps，拒绝补偿目标";
+      return false;
+    }
+
+    // Already at the requested target: report success without a second driver
+    // call, so the caller's target and the encoder state stay aligned.
+    if (compensation_active && compensation_target_kbps == target_kbps) {
+      return true;
+    }
+    if (!compensation_active && target_kbps == base_kbps) {
+      return true;
+    }
+
+    // Always derive from the base snapshot.  Repeated target changes must not
+    // compound VBV or average/max rounding from the previous compensation.
+    NV_ENC_CONFIG enc_config = compensation_base_config;
+    enc_config.rcParams.averageBitRate = static_cast<uint32_t>(target_kbps) * 1000;
+    enc_config.rcParams.maxBitRate = static_cast<uint32_t>(target_kbps) * 1000;
+
+    // Scale the custom VBV window with the target for every codec, mirroring
+    // the base target's per-frame window.  A zero window means the hardware
+    // controls it; leave it alone.  Keep the existing 100000 byte floor, but
+    // returning to base restores the snapshot's VBV exactly: applying the floor
+    // there could leave a session whose base VBV is below it permanently
+    // different from the configuration it was created with.
+    const uint32_t base_vbv = compensation_base_config.rcParams.vbvBufferSize;
+    if (base_vbv > 0) {
+      if (target_kbps == base_kbps) {
+        enc_config.rcParams.vbvBufferSize = base_vbv;
+      }
+      else {
+        uint64_t scaled = static_cast<uint64_t>(base_vbv) * target_kbps / base_kbps;
+        scaled = std::max<uint64_t>(scaled, 100000);  // 至少100K
+        scaled = std::min<uint64_t>(scaled, std::numeric_limits<uint32_t>::max());
+        enc_config.rcParams.vbvBufferSize = static_cast<uint32_t>(scaled);
+      }
+    }
+
+    NV_ENC_RECONFIGURE_PARAMS reconfigure_params = { NV_ENC_RECONFIGURE_PARAMS_VER };
+    reconfigure_params.reInitEncodeParams = saved_init_params;
+    reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
+    // VRR compensation is a rate-control-only change.  In particular do not
+    // reuse the HEVC upward path of set_bitrate(): it resets the encoder and
+    // forces an IDR.  Whether HEVC needs that after a confirmed upward target
+    // is a hardware question still tracked in the design document.
+    reconfigure_params.resetEncoder = 0;
+    reconfigure_params.forceIDR = 0;
+
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
+      BOOST_LOG(warning) << "NvEnc: 补偿码率设置失败(target=" << target_kbps
+                         << " base=" << base_kbps << " Kbps): " << last_nvenc_error_string;
+      return false;
+    }
+
+    current_enc_config = enc_config;
+    compensation_active = target_kbps != base_kbps;
+    compensation_target_kbps = compensation_active ? target_kbps : 0;
     return true;
   }
 

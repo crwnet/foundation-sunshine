@@ -53,6 +53,12 @@ namespace nvenc {
     bool
     set_bitrate(int bitrate_kbps) override;
 
+    bool
+    supports_compensation_bitrate() const override;
+
+    bool
+    set_compensation_bitrate(int target_kbps, int base_kbps) override;
+
     void
     set_hdr_metadata(const std::optional<nvenc_hdr_metadata> &metadata) override;
 
@@ -134,7 +140,16 @@ namespace nvenc {
     } encoder_state;
 
     NV_ENC_INITIALIZE_PARAMS saved_init_params;  // 保存初始化参数
-    NV_ENC_CONFIG current_enc_config;  // 保存当前的编码器配置
+    NV_ENC_CONFIG current_enc_config;  // 保存当前的编码器配置（可能带补偿目标）
+
+    // VRR compensation derives average/max/VBV from this uncompensated base
+    // snapshot every time, never from the previous compensated config.  It is
+    // captured on creation and replaced by every global set_bitrate().
+    NV_ENC_CONFIG compensation_base_config {};
+    bool compensation_base_valid = false;
+    bool dynamic_bitrate_change_supported = false;
+    bool compensation_active = false;
+    int compensation_target_kbps = 0;
 
     // HDR metadata support
     std::optional<nvenc_hdr_metadata> hdr_metadata;

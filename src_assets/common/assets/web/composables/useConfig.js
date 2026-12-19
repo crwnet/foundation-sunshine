@@ -106,6 +106,7 @@ const DEFAULT_TABS = [
       fps: '[60,90,120,144]',
       max_bitrate: 0,
       variable_refresh_rate: 'disabled',
+      vrr_dynamic_bitrate: 'disabled',
       minimum_fps_target: 0,
     },
   },

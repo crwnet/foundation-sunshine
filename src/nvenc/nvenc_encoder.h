@@ -76,6 +76,30 @@ namespace nvenc {
     set_bitrate(int bitrate_kbps) = 0;
 
     /**
+     * @brief Whether this encoder can change its rate-control target at runtime
+     *        through the VRR compensation entry.
+     */
+    virtual bool
+    supports_compensation_bitrate() const = 0;
+
+    /**
+     * @brief Set a temporary VRR compensation target derived from a base
+     *        snapshot.
+     *
+     * Unlike set_bitrate(), this sets average/max to target, scales VBV from
+     * the base snapshot rather than the last compensation, and never resets
+     * the encoder or forces an IDR.  The caller owns the base budget and must
+     * pass the same base_kbps that set_bitrate() last established.
+     *
+     * @param target_kbps Compensation target in kbps, clamped by the caller to
+     *        [base_kbps, min(800000, base_kbps * N / Fmin)].
+     * @param base_kbps Currently applied encoder budget in kbps.
+     * @return true if the encoder accepted the target (or already had it).
+     */
+    virtual bool
+    set_compensation_bitrate(int target_kbps, int base_kbps) = 0;
+
+    /**
      * @brief Set HDR metadata for the encoder.
      *        When set, the encoder will include mastering display and content light level
      *        metadata in the encoded bitstream (HEVC and AV1 only).

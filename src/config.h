@@ -132,6 +132,7 @@ namespace config {
     std::string manual_refresh_rate;
     int hdr_prep;
     bool variable_refresh_rate;  // Allow video stream framerate to match render framerate for VRR support
+    bool vrr_dynamic_bitrate;  // VRR dynamic bitrate compensation (experimental, NVENC only): keep the on-wire bitrate at the client ceiling when the encoded framerate drops below the negotiated framerate
     int minimum_fps_target;  // Minimum FPS target (0 = auto, 1-1000 = minimum FPS to maintain)
     bool input_activity_boost;  // Temporarily raise encoding cadence after local input while VRR is active
     int input_activity_boost_fps;  // Minimum FPS floor to maintain during the input activity boost window

@@ -570,6 +570,7 @@ namespace config {
     {},  // manual_refresh_rate
     (int) display_device::parsed_config_t::hdr_prep_e::automatic,  // hdr_prep
     false,  // variable_refresh_rate
+    false,  // vrr_dynamic_bitrate (experimental, off by default)
     0,  // minimum_fps_target (0 = auto, about half the stream FPS)
     true,  // input_activity_boost
     60,  // input_activity_boost_fps
@@ -1513,6 +1514,7 @@ namespace config {
     int_f(vars, "hdr_prep", video.hdr_prep, display_device::parsed_config_t::hdr_prep_from_view);
     int_f(vars, "max_bitrate", video.max_bitrate);
     bool_f(vars, "variable_refresh_rate", video.variable_refresh_rate);
+    bool_f(vars, "vrr_dynamic_bitrate", video.vrr_dynamic_bitrate);
     int_between_f(vars, "minimum_fps_target", video.minimum_fps_target, { 0, 1000 });
     bool_f(vars, "input_activity_boost", video.input_activity_boost);
     int_between_f(vars, "input_activity_boost_fps", video.input_activity_boost_fps, { 0, 1000 });

@@ -56,6 +56,7 @@ extern "C" {
 #include "video_hdr_metadata.h"
 #include "video_idle_policy.h"
 #include "video_probe.h"
+#include "video_vrr_budget.h"
 
 #ifdef _WIN32
   #include "nvenc/win/nvenc_dynamic_factory.h"
@@ -1007,6 +1008,18 @@ namespace video {
       return device && device->nvenc && device->nvenc->set_bitrate(bitrate_kbps);
     }
 
+    bool
+    supports_compensation_bitrate() const {
+      return device && device->nvenc && device->nvenc->supports_compensation_bitrate();
+    }
+
+    /// Temporary VRR target on top of the current base snapshot.  Never used
+    /// by the global bitrate_budget path; that path keeps set_bitrate().
+    bool
+    set_compensation_bitrate(int target_kbps, int base_kbps) {
+      return device && device->nvenc && device->nvenc->set_compensation_bitrate(target_kbps, base_kbps);
+    }
+
     void
     set_dynamic_param(const dynamic_param_t &param) override {
       if (!device || !device->nvenc) return;
@@ -1079,7 +1092,7 @@ namespace video {
       if (gated.decision == decision_e::hold || dv_action == dv_action_e::hold) {
         // Keep converting so the asynchronous analyzer advances, without
         // sending a startup IDR before its dynamic metadata is ready.
-        return { {}, frame_index, false, false };
+        return { {}, frame_index, false, false, false, true };
       }
 
       // Pass per-frame HDR luminance stats to NVENC for dynamic metadata injection
@@ -1124,6 +1137,25 @@ namespace video {
     frame_timestamp_ring_t frame_timestamps;
     hdr_metadata::vivid_startup_gate_t vivid_gate;
     bool force_idr = false;
+  };
+
+  /// Per-submission view of the VRR budget account.  encode_run owns the
+  /// controller; NVENC receives only this short-lived observer for the call.
+  /// The epoch captured with the reservation keeps a late output from an old
+  /// session, idle reset or base rebase from touching the new account.
+  struct vrr_budget_sink_t {
+    video::vrr_budget_controller *controller = nullptr;
+    std::uint64_t epoch = 0;
+
+    bool current() const {
+      return controller && controller->epoch() == epoch;
+    }
+    void settle(std::uint64_t frame_index, std::size_t encoded_bytes) const {
+      if (current()) controller->settle_frame(frame_index, encoded_bytes);
+    }
+    void refund(std::uint64_t frame_index) const {
+      if (current()) controller->refund_frame(frame_index);
+    }
   };
 
   class amf_encode_session_t: public encode_session_t {
@@ -2742,7 +2774,8 @@ namespace video {
     safe::mail_raw_t::queue_t<packet_t> &packets,
     std::uint64_t channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
-    std::optional<platf::frame_pipeline_trace_t> pipeline_trace) {
+    std::optional<platf::frame_pipeline_trace_t> pipeline_trace,
+    const vrr_budget_sink_t *budget_sink = nullptr) {
     const auto submitted_frame_index = static_cast<uint64_t>(frame_nr);
     if (pipeline_trace) {
       pipeline_trace->encode_submit = std::chrono::steady_clock::now();
@@ -2753,8 +2786,16 @@ namespace video {
     if (encoded_frame.data.empty()) {
       // Empty data with valid frame_index means encoder needs more input (NV_ENC_ERR_NEED_MORE_INPUT).
       // This is not an error - just return success and continue with next frame.
-      if (encoded_frame.frame_index == static_cast<uint64_t>(frame_nr)) {
-        BOOST_LOG(debug) << "NvENC: frame " << frame_nr << " buffered, waiting for more input";
+      if (encoded_frame.frame_index == static_cast<uint64_t>(frame_nr) &&
+          (encoded_frame.submitted || encoded_frame.held || !budget_sink)) {
+        if (!budget_sink || encoded_frame.submitted) {
+          BOOST_LOG(debug) << "NvEnc: frame " << frame_nr << " buffered, waiting for more input";
+        }
+        else {
+          // A startup hold never entered the encoder.  Leaving its reservation
+          // pending would strand the account, so return it now.
+          budget_sink->refund(encoded_frame.frame_index);
+        }
         return 0;
       }
       BOOST_LOG(error) << "NvENC returned empty packet";
@@ -2769,6 +2810,9 @@ namespace video {
     // encoder's own frame index round trip — never by callback order.
     const bool dv_startup = session.dolby_vision_.startup_pending();
     if (dv_startup && !encoded_frame.idr) {
+      // Bytes were produced even though the access unit is discarded.  Charge
+      // them to the reservation; the caller's refund is then a no-op.
+      if (budget_sink) budget_sink->settle(encoded_frame.frame_index, encoded_frame.data.size());
       BOOST_LOG(error) << "NVENC: Dolby Vision startup output is not an IDR; requesting encoder recovery";
       return -1;
     }
@@ -2778,6 +2822,11 @@ namespace video {
       session.dolby_vision_.disable();
     }
     session.report_dolby_vision_output(dv_injected);
+
+    // The output buffer is the access unit this frame actually produced.  Settle
+    // by its index before moving the bytes, so delayed/reordered output is
+    // charged to the reservation it belongs to and not to the submission order.
+    if (budget_sink) budget_sink->settle(encoded_frame.frame_index, encoded_frame.data.size());
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
@@ -2915,13 +2964,14 @@ namespace video {
     safe::mail_raw_t::queue_t<packet_t> &packets,
     std::uint64_t channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
-    std::optional<platf::frame_pipeline_trace_t> pipeline_trace) {
+    std::optional<platf::frame_pipeline_trace_t> pipeline_trace,
+    const vrr_budget_sink_t *budget_sink = nullptr) {
     auto &session = *session_ptr;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
       return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace));
     }
     else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace));
+      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace), budget_sink);
     }
     else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
       return encode_amf(frame_nr, *amf_session, packets, channel_data, frame_timestamp, std::move(pipeline_trace));
@@ -3815,6 +3865,42 @@ namespace video {
     session->perf_session_id = config.perf_session_id;
     apply_pending_nr_change();
 
+    // VRR dynamic bitrate compensation (NVENC only).  encode_run owns the
+    // account; the encoder only receives a short-lived per-call observer whose
+    // epoch is captured when the frame is reserved.  A session rebuild or a
+    // global base-budget change discards the old epochs and target.
+    std::unique_ptr<video::vrr_budget_controller> vrr_budget;
+    nvenc_encode_session_t *vrr_nvenc_session = nullptr;
+    const void *vrr_budget_observed_session = nullptr;
+    auto vrr_summary_since = std::chrono::steady_clock::now();
+    auto reset_vrr_budget = [&]() {
+      vrr_budget.reset();
+      vrr_nvenc_session = nullptr;
+      vrr_summary_since = std::chrono::steady_clock::now();
+      vrr_budget_observed_session = session.get();
+      auto *nvenc_session = dynamic_cast<nvenc_encode_session_t *>(session.get());
+      if (!config::video.vrr_dynamic_bitrate || !config::video.variable_refresh_rate ||
+          !nvenc_session || !session->bitrate_budget || !nvenc_session->supports_compensation_bitrate()) {
+        return;
+      }
+
+      const auto fps = config.get_effective_framerate();
+      const auto base = session->bitrate_budget->applied().encoder_kbps;
+      auto controller = std::make_unique<video::vrr_budget_controller>(fps, base);
+      if (!controller->enabled()) {
+        BOOST_LOG(warning) << "VRR bitrate: compensation disabled (negotiated fps=" << fps
+                           << ", encoder base=" << base << " Kbps)";
+        return;
+      }
+      BOOST_LOG(info) << "VRR bitrate: compensation enabled, negotiated=" << fps
+                      << " fps, base=" << base << " Kbps, maximum=" << controller->maximum_kbps()
+                      << " Kbps, minimum=" << controller->minimum_fps() << " fps";
+      vrr_budget_observed_session = session.get();
+      vrr_nvenc_session = nvenc_session;
+      vrr_budget = std::move(controller);
+    };
+    reset_vrr_budget();
+
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
     // we will complete the encoder teardown in a separate thread if supported.
     // This will move expensive processing off the encoder thread to allow us
@@ -4004,6 +4090,25 @@ namespace video {
       if (current_img) rebuild_context.emplace(*disp, encoder, config, *current_img);
       const bool session_rebuilt = apply_pending_bitrate(session, rebuild_context ? &*rebuild_context : nullptr, &nr_change_event);
       const auto preconverted_image = session_rebuilt ? current_img : std::shared_ptr<platf::img_t> {};
+      if (vrr_budget) {
+        if (session_rebuilt || vrr_budget_observed_session != session.get()) {
+          // A rebuilt encoder session invalidates every old reservation and
+          // whatever compensation target the previous one had.
+          reset_vrr_budget();
+        }
+        else if (const auto base = session->bitrate_budget ? session->bitrate_budget->applied().encoder_kbps : 0;
+                 base > 0 && base != vrr_budget->base_kbps()) {
+          // Global bitrate/FEC budget changed: set_bitrate() already applied
+          // the new base to the encoder, so start a fresh account on it.
+          vrr_budget->rebase(base);
+          BOOST_LOG(info) << "VRR bitrate: base changed to " << base
+                          << " Kbps, maximum=" << vrr_budget->maximum_kbps()
+                          << " Kbps, target reset to base";
+        }
+      }
+      else if (vrr_budget_observed_session != session.get()) {
+        reset_vrr_budget();
+      }
 
       if (requested_idr_frame) {
         session->request_idr_frame();
@@ -4093,13 +4198,80 @@ namespace video {
         continue;
       }
 
-      if (encode(frame_nr++, session, packets, channel_data, frame_timestamp, std::move(pipeline_trace))) {
+      // Decide the VRR compensation target for the frame about to be submitted,
+      // after the skip test (so skipped frames only add time to the account).
+      // A target is only adopted once the encoder accepts it; the reservation
+      // is then settled by actual output bytes, or refunded on failure.
+      const int64_t vrr_frame_index = frame_nr;
+      vrr_budget_sink_t vrr_sink;
+      if (vrr_budget) {
+        // The controller only exists for a native NVENC session; the pointer is
+        // refreshed by reset_vrr_budget() on every rebuild/base change.
+        const auto decision = vrr_budget->decide(std::chrono::steady_clock::now());
+        if (decision.target_changed) {
+          const bool applied = vrr_nvenc_session &&
+            vrr_nvenc_session->set_compensation_bitrate(decision.proposed_target_kbps, vrr_budget->base_kbps());
+          vrr_budget->resolve_target(applied);
+          if (applied) {
+            BOOST_LOG(info) << "VRR bitrate target applied: reason=" << decision.reason
+                            << ", target=" << decision.previous_target_kbps << "->" << decision.proposed_target_kbps << " Kbps"
+                            << ", base=" << vrr_budget->base_kbps() << " Kbps"
+                            << ", gap=" << decision.gap_ms << "ms, median=" << decision.median_ms << "ms"
+                            << ", A_credit=" << decision.a_credit_kbps
+                            << ", A_cadence=" << decision.a_cadence_kbps
+                            << ", A_gap=" << decision.a_gap_kbps
+                            << ", credit=" << decision.credit_ratio << " of cap";
+          }
+          else {
+            BOOST_LOG(warning) << "VRR bitrate target rejected: reason=" << decision.reason
+                               << ", target=" << decision.previous_target_kbps << "->" << decision.proposed_target_kbps << " Kbps"
+                               << ", base=" << vrr_budget->base_kbps() << " Kbps"
+                               << ", gap=" << decision.gap_ms << "ms, median=" << decision.median_ms << "ms"
+                               << ", A_credit=" << decision.a_credit_kbps
+                               << ", A_cadence=" << decision.a_cadence_kbps
+                               << ", A_gap=" << decision.a_gap_kbps
+                               << ", credit=" << decision.credit_ratio << " of cap";
+          }
+        }
+        if (const auto reservation = vrr_budget->reserve(static_cast<uint64_t>(vrr_frame_index))) {
+          vrr_sink.controller = vrr_budget.get();
+          vrr_sink.epoch = reservation->epoch;
+        }
+        else {
+          BOOST_LOG(warning) << "VRR bitrate: no reservation for frame " << vrr_frame_index
+                             << "; uncompensated framing continues";
+        }
+      }
+
+      if (encode(frame_nr++, session, packets, channel_data, frame_timestamp, std::move(pipeline_trace),
+                 vrr_sink.controller ? &vrr_sink : nullptr)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
+        // The frame produced no packet; return its unconsumed reservation.
+        if (vrr_sink.controller) vrr_sink.refund(static_cast<uint64_t>(vrr_frame_index));
         if (backend_failure_handler) {
           backend_failure_handler();
         }
         // Don't exit permanently — break to let the outer reinit loop handle recovery
         break;
+      }
+
+      // Low-frequency diagnostics: a 10 s cadence is enough to see how the
+      // account behaves without per-frame log noise.
+      if (vrr_budget) {
+        const auto summary_now = std::chrono::steady_clock::now();
+        if (summary_now - vrr_summary_since >= 10s) {
+          const auto cap = vrr_budget->credit_cap_bits();
+          BOOST_LOG(info) << "VRR bitrate summary: target=" << vrr_budget->target_kbps()
+                          << ", base=" << vrr_budget->base_kbps()
+                          << ", credit=" << (cap > 0.0 ? vrr_budget->credit_bits() / cap : 0.0) << " of cap"
+                          << ", applied=" << vrr_budget->applied_target_changes()
+                          << ", rejected=" << vrr_budget->rejected_target_changes()
+                          << ", settled_frames=" << vrr_budget->settled_frames()
+                          << ", settled_MB=" << (vrr_budget->settled_bits() / 8.0 / 1e6)
+                          << ", refunded_frames=" << vrr_budget->refunded_frames()
+                          << ", pending=" << vrr_budget->pending_count();
+          vrr_summary_since = summary_now;
+        }
       }
 
       session->request_normal_frame();
